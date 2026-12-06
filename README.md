@@ -84,6 +84,26 @@ ratelimit.resilience.local-scale=0.5               # 2 instances: each enforces 
 ratelimit.api-key-header=X-API-Key
 ```
 
+How a request flows through the starter:
+
+```mermaid
+flowchart TD
+    S([Application starts]) --> S1["Auto-configuration creates the Redis client, limiter,<br/>key resolver, interceptor, metrics and health check<br/>(each skipped if you define your own)"]
+    S1 --> S2{"Is every @RateLimited<br/>annotation valid?"}
+    S2 -- no --> S3["Start-up fails, naming the endpoint<br/>e.g. Invalid @RateLimited on BookController#search"]
+    S2 -- yes --> R([Request arrives])
+    R --> A{"@RateLimited on the method?<br/>If not, on the controller class?"}
+    A -- neither --> C([Controller runs, no limit])
+    A -- found --> O["Apply ratelimit.overrides for this limit's name"]
+    O --> K{"Who is the client?<br/>IP, API key, user or global"}
+    K -- "can't tell<br/>(no key, not signed in)" --> U["401 unauthorized"]
+    K -- identified --> L["Ask the limiter for<br/>name:client"]
+    L --> D{Allowed?}
+    D -- no --> T["429 + Retry-After<br/>+ RateLimit-* headers"]
+    D -- yes --> H["Add RateLimit-* headers"] --> C2([Controller runs])
+    L -. every decision .-> M["Micrometer: ratelimit.requests,<br/>ratelimit.decision"]
+```
+
 A runnable example is in [`examples/spring-demo`](examples/spring-demo): `./gradlew :spring-demo:run`, then
 `curl -i http://localhost:8090/books/search?q=java` six times.
 
@@ -104,7 +124,70 @@ flowchart LR
     P -.-> G2
 ```
 
-For each request, the gateway:
+### Request lifecycle
+
+Every path a request can take through the gateway, with the status it ends in:
+
+```mermaid
+flowchart TD
+    A([Request arrives]) --> B{"Path is /_gateway/health<br/>or /_gateway/metrics?"}
+    B -- yes --> B1["Health JSON or<br/>Prometheus metrics"]
+    B -- no --> C{"Matches a route?<br/>longest prefix first"}
+    C -- no --> C1["404 not_found"]
+    C -- yes --> D{"How does this route<br/>identify clients?"}
+    D -- ip --> E["Client = remote IP<br/>(first X-Forwarded-For address<br/>only if trust-forwarded-for=true)"]
+    D -- api-key --> F{"X-API-Key header?"}
+    F -- missing --> F1["401 unauthorized"]
+    F -- "over 256 chars" --> F2["400 bad_request"]
+    F -- present --> G["Client = SHA-256 hash of the key"]
+    E --> H["Limiter key = route:client"]
+    G --> H
+    H --> I[["Rate-limit decision<br/>(next diagram)"]]
+    I --> J{Allowed?}
+    J -- no --> J1["429 rate_limited<br/>Retry-After + RateLimit-* headers"]
+    J -- yes --> K{"Body within<br/>max-body-bytes?"}
+    K -- no --> K1["413 payload_too_large"]
+    K -- yes --> L["Forward upstream:<br/>strip prefix if configured,<br/>drop hop-by-hop headers,<br/>add X-Forwarded-For/Host/Proto"]
+    L --> N{"Upstream result"}
+    N -- "no answer in time" --> N1["504 upstream_timeout"]
+    N -- "can't connect" --> N2["502 bad_gateway"]
+    N -- response --> N3["Stream status, headers and body back,<br/>plus RateLimit-* and X-Gateway-Instance"]
+```
+
+### Rate-limit decision
+
+What happens inside "Rate-limit decision", including Redis failures:
+
+```mermaid
+flowchart TD
+    A(["tryAcquire(key, policy, permits)"]) --> B{"Circuit breaker<br/>allows a Redis call?"}
+    B -- "yes: CLOSED,<br/>or OPEN long enough (one trial call)" --> C["EVALSHA: send the script's hash,<br/>the key and the limits"]
+    C --> D{"Redis reply"}
+    D -- "NOSCRIPT<br/>(Redis restarted, cache empty)" --> C2["EVAL: send the full script once;<br/>Redis caches it again"] --> D
+    D -- "decision within the timeout" --> E["Breaker: success, CLOSED<br/>Use Redis's answer"]
+    D -- "timeout, refused<br/>or no free connection" --> F["Breaker: one more failure<br/>(5 in a row: OPEN)"]
+    B -- "no: OPEN" --> G
+    F --> G{"failure-mode"}
+    G -- fail_open --> G1["Allow"]
+    G -- fail_closed --> G2["Deny, retry after 1 s"]
+    G -- local_fallback --> G3["Decide in memory with<br/>limit × local-scale"]
+```
+
+Inside Redis, every algorithm's script follows the same shape:
+
+```mermaid
+flowchart TD
+    A(["Script starts: Redis runs it to the end<br/>with no other command in between"]) --> B["now = Redis server time"]
+    B --> C["Read this client's state<br/>(one key: a hash or a sorted set)"]
+    C --> D["Bring it up to now:<br/>refill tokens, roll the window<br/>or drop entries older than the window"]
+    D --> E{"Room for these permits?"}
+    E -- yes --> F["Record the permits<br/>Set a TTL so idle keys disappear"]
+    E -- no --> G["Take nothing<br/>Work out exactly when they would fit"]
+    F --> H(["Return allowed, remaining,<br/>retry-after ms, reset-after ms"])
+    G --> H
+```
+
+In short, for each request the gateway:
 
 1. Matches the longest route prefix (`/api/orders` wins over `/`). No match → `404`.
 2. Identifies the client by its `X-API-Key` (missing → `401`) or its IP address, depending on the route.
@@ -151,6 +234,20 @@ Lua script runs in Redis with nothing interleaved, so read, decide and write hap
 [two-instance test](core/src/test/java/dev/ratelimit/core/redis/RedisRateLimiterTest.java) sends 1,000 concurrent
 requests through two separate clients and requires exactly 100 allowed, for every algorithm.
 
+```mermaid
+sequenceDiagram
+    participant G1 as gateway-1
+    participant R as Redis
+    participant G2 as gateway-2
+    Note over G1,G2: Without a script: both read 99 and both allow, so 101 get through
+    Note over R: count = 99, limit = 100
+    G1->>R: EVALSHA (client X)
+    G2->>R: EVALSHA (client X), at the same moment
+    Note over R: Scripts run one after the other, never interleaved
+    R-->>G1: allowed (count now 100, remaining 0)
+    R-->>G2: denied (retry after N ms)
+```
+
 **Redis is the clock.** Every script reads `redis.call('TIME')` instead of taking a timestamp from the gateway.
 Two gateway hosts whose clocks differ by 300 ms would otherwise disagree about windows and refill.
 
@@ -167,6 +264,18 @@ again. A test runs `SCRIPT FLUSH` mid-sequence and checks that nothing is lost.
 **Redis failures are planned for.** Every Redis call has a short timeout (200 ms by default). After 5 failures in
 a row, a circuit breaker stops calling Redis for 5 seconds, then lets one trial call through. In the meantime the
 route follows its failure mode:
+
+```mermaid
+stateDiagram-v2
+    [*] --> CLOSED
+    CLOSED --> CLOSED: success (failure count resets)
+    CLOSED --> OPEN: 5 failures in a row
+    OPEN --> HALF_OPEN: open-ms passed (5 s), one trial call
+    HALF_OPEN --> CLOSED: trial succeeds
+    HALF_OPEN --> OPEN: trial fails
+```
+
+While the breaker is OPEN, requests don't wait on Redis at all; they go straight to the failure mode:
 
 | `limiter.failure-mode` | During an outage | Trade-off |
 |---|---|---|
