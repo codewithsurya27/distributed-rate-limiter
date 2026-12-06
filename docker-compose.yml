@@ -1,0 +1,70 @@
+# Two gateway instances behind nginx, sharing one Redis, in front of a demo upstream.
+#   docker compose up --build
+#   curl -i -H "X-API-Key: demo" http://localhost:8080/api/orders
+# Prometheus: http://localhost:9090 (try the query gateway_requests_total)
+# Spring Boot demo using the starter: curl -i http://localhost:8090/books/search?q=java
+
+x-gateway: &gateway
+  build: .
+  image: distributed-rate-limiter:latest
+  depends_on:
+    redis:
+      condition: service_healthy
+    upstream:
+      condition: service_started
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  upstream:
+    image: distributed-rate-limiter:latest
+    build: .
+    entrypoint: ["java", "-cp", "/app/gateway.jar", "dev.ratelimit.gateway.demo.EchoServer"]
+    command: ["9000", "upstream"]
+
+  gateway-1:
+    <<: *gateway
+    environment:
+      GATEWAY_SERVER_INSTANCE_ID: gateway-1
+    ports: ["8081:8080"]
+
+  gateway-2:
+    <<: *gateway
+    environment:
+      GATEWAY_SERVER_INSTANCE_ID: gateway-2
+    ports: ["8082:8080"]
+
+  # The Spring Boot demo, rate limited by the starter and sharing the same Redis.
+  spring-demo:
+    image: distributed-rate-limiter:latest
+    build: .
+    entrypoint: ["/app/spring-demo/bin/spring-demo"]
+    environment:
+      RATELIMIT_REDIS_HOST: redis
+    ports: ["8090:8090"]
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  lb:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./config/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports: ["8080:80"]
+    depends_on: [gateway-1, gateway-2]
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+    depends_on: [gateway-1, gateway-2]
