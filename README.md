@@ -1,4 +1,5 @@
 # Distributed Rate Limiter & API Gateway
+[![CI](https://github.com/codewithsurya27/distributed-rate-limiter/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR-USERNAME/distributed-rate-limiter/actions/workflows/ci.yml)
 
 A rate-limiting reverse proxy in Java 21. Several gateway instances share their limits through Redis, so a client
 gets exactly its limit no matter which instance it reaches. Four algorithms, each one atomic Lua script. If Redis
